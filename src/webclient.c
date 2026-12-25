@@ -214,25 +214,35 @@ static int webclient_resolve_address(struct webclient_session *session, struct a
     port_ptr = strstr(host_addr + host_addr_len, ":");
     if (port_ptr && (!path_ptr || (port_ptr < path_ptr)))
     {
-        if (!path_ptr)
+        size_t port_len = path_ptr ? (size_t)(path_ptr - port_ptr - 1) : strlen(port_ptr + 1);
+        size_t idx;
+        long port_num;
+
+        if ((port_len == 0) || (port_len >= sizeof(port_str)))
         {
-            strcpy(port_str, port_ptr + 1);
+            rc = -WEBCLIENT_ERROR;
+            goto __exit;
         }
-        else
+        memcpy(port_str, port_ptr + 1, port_len);
+        port_str[port_len] = '\0';
+        for (idx = 0; idx < port_len; idx++)
         {
-            int port_len = path_ptr - port_ptr - 1;
-            strncpy(port_str, port_ptr + 1, port_len);
-            port_str[port_len] = '\0';
+            if (!isdigit((unsigned char)port_str[idx]))
+            {
+                rc = -WEBCLIENT_ERROR;
+                goto __exit;
+            }
+        }
+        port_num = strtol(port_str, RT_NULL, 10);
+        if ((port_num < 1) || (port_num > 65535))
+        {
+            rc = -WEBCLIENT_ERROR;
+            goto __exit;
         }
     }
     else
     {
         port_ptr = RT_NULL;
-    }
-
-    if (port_ptr && (!path_ptr))
-    {
-        strcpy(port_str, port_ptr + 1);
     }
 
     /* ipv4 or domain. */
@@ -916,62 +926,122 @@ static int webclient_clean(struct webclient_session *session);
  * @return <0: send GET request failed
  *         >0: response http status code
  */
+#ifndef WEBCLIENT_MAX_REDIRECT
+#define WEBCLIENT_MAX_REDIRECT 5
+#endif
+
+static int webclient_redirect_allowed(const char *current_url, const char *next_url)
+{
+    int cur_is_https;
+    int next_is_http;
+    int next_is_https;
+
+    if ((current_url == RT_NULL) || (next_url == RT_NULL))
+    {
+        return 0;
+    }
+    cur_is_https = (strncmp(current_url, "https://", 8) == 0);
+    next_is_http = (strncmp(next_url, "http://", 7) == 0);
+    next_is_https = (strncmp(next_url, "https://", 8) == 0);
+    if (!next_is_http && !next_is_https)
+    {
+        return 0;
+    }
+    if (cur_is_https && next_is_http)
+    {
+        LOG_E("refuse redirect downgrade from https to http");
+        return 0;
+    }
+    return 1;
+}
+
 int webclient_get(struct webclient_session *session, const char *URI)
 {
     int rc = WEBCLIENT_OK;
     int resp_status = 0;
+    int redirect_count = 0;
+    const char *current_url = URI;
+    char *owned_url = RT_NULL;
 
     RT_ASSERT(session);
     RT_ASSERT(URI);
 
-    rc = webclient_connect(session, URI);
-    if (rc != WEBCLIENT_OK)
+    for (;;)
     {
-        /* connect to webclient server failed. */
-        return rc;
-    }
-
-    rc = webclient_send_header(session, WEBCLIENT_GET);
-    if (rc != WEBCLIENT_OK)
-    {
-        /* send header to webclient server failed. */
-       return rc;
-    }
-
-    /* handle the response header of webclient server */
-    resp_status = webclient_handle_response(session);
-
-    LOG_D("get position handle response(%d).", resp_status);
-
-    if (resp_status > 0)
-    {
-        const char *location = webclient_header_fields_get(session, "Location");
-
-        /* relocation */
-        if ((resp_status == 302 || resp_status == 301) && location)
+        rc = webclient_connect(session, current_url);
+        if (rc != WEBCLIENT_OK)
         {
-            char *new_url;
-
-            new_url = web_strdup(location);
-            if (new_url == RT_NULL)
-            {
-                return -WEBCLIENT_NOMEM;
-            }
-
-            /* clean webclient session */
-            webclient_clean(session);
-            /* clean webclient session header */
-            session->header->length = 0;
-            web_memset(session->header->buffer, 0, session->header->size);
-
-            rc = webclient_get(session, new_url);
-
-            web_free(new_url);
-            return rc;
+            /* connect to webclient server failed. */
+            goto __exit;
         }
+
+        rc = webclient_send_header(session, WEBCLIENT_GET);
+        if (rc != WEBCLIENT_OK)
+        {
+            /* send header to webclient server failed. */
+            goto __exit;
+        }
+
+        /* handle the response header of webclient server */
+        resp_status = webclient_handle_response(session);
+
+        LOG_D("get position handle response(%d).", resp_status);
+
+        if (resp_status > 0)
+        {
+            const char *location = webclient_header_fields_get(session, "Location");
+
+            /* relocation (bounded iterative loop, no protocol downgrade) */
+            if ((resp_status == 302 || resp_status == 301) && location)
+            {
+                char *new_url;
+
+                if (redirect_count >= WEBCLIENT_MAX_REDIRECT)
+                {
+                    LOG_E("too many HTTP redirects (%d)", redirect_count);
+                    rc = -WEBCLIENT_ERROR;
+                    goto __exit;
+                }
+                if (!webclient_redirect_allowed(current_url, location))
+                {
+                    rc = -WEBCLIENT_ERROR;
+                    goto __exit;
+                }
+
+                new_url = web_strdup(location);
+                if (new_url == RT_NULL)
+                {
+                    rc = -WEBCLIENT_NOMEM;
+                    goto __exit;
+                }
+
+                /* clean webclient session */
+                webclient_clean(session);
+                /* clean webclient session header */
+                session->header->length = 0;
+                web_memset(session->header->buffer, 0, session->header->size);
+
+                if (owned_url != RT_NULL)
+                {
+                    web_free(owned_url);
+                }
+                owned_url = new_url;
+                current_url = owned_url;
+                redirect_count++;
+                continue;
+            }
+        }
+
+        rc = resp_status;
+        break;
     }
 
-    return resp_status;
+__exit:
+    if (owned_url != RT_NULL)
+    {
+        web_free(owned_url);
+    }
+    return rc;
 }
 
 /**
@@ -1057,6 +1127,9 @@ int webclient_shard_position_function(struct webclient_session *session, const c
     char *buffer = RT_NULL;
     int start_position, end_position = 0;
     int total_len = 0;
+    int redirect_count = 0;
+    const char *current_url = URI;
+    char *owned_url = RT_NULL;
 
     RT_ASSERT(session);
     RT_ASSERT(URI);
@@ -1070,7 +1143,7 @@ int webclient_shard_position_function(struct webclient_session *session, const c
     {
         if(session->socket == -1)
         {
-            rc = webclient_connect(session, URI);
+            rc = webclient_connect(session, current_url);
             if (rc != WEBCLIENT_OK)
             {
                 break;
@@ -1106,9 +1179,22 @@ int webclient_shard_position_function(struct webclient_session *session, const c
         }
 
         const char *location = webclient_header_fields_get(session, "Location");
+        /* relocation (bounded iterative loop, no protocol downgrade) */
         if ((resp_status == 302 || resp_status == 301) && location)
         {
             char *new_url;
+
+            if (redirect_count >= WEBCLIENT_MAX_REDIRECT)
+            {
+                LOG_E("too many HTTP redirects (%d)", redirect_count);
+                rc = -WEBCLIENT_ERROR;
+                break;
+            }
+            if (!webclient_redirect_allowed(current_url, location))
+            {
+                rc = -WEBCLIENT_ERROR;
+                break;
+            }
 
             new_url = web_strdup(location);
             if (new_url == RT_NULL)
@@ -1119,10 +1205,17 @@ int webclient_shard_position_function(struct webclient_session *session, const c
 
             /* clean webclient session */
             webclient_clean(session);
-            rc = webclient_shard_position_function(session, new_url, start, length, mem_size);
 
-            web_free(new_url);
-            break;
+            if (owned_url != RT_NULL)
+            {
+                web_free(owned_url);
+            }
+            owned_url = new_url;
+            current_url = owned_url;
+            redirect_count++;
+            start_position = start;
+            end_position = start;
+            continue;
         }
 
         if (resp_status != 206)
@@ -1148,6 +1241,10 @@ int webclient_shard_position_function(struct webclient_session *session, const c
     }
 
     webclient_clean(session);
+    if (owned_url != RT_NULL)
+    {
+        web_free(owned_url);
+    }
     return rc;
 }
 
